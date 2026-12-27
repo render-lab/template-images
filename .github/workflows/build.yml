@@ -1,0 +1,102 @@
+name: Build an image
+run-name: Build ${{ inputs.name }} from ${{ inputs.repository }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: Short app name, used in the image tag
+        required: true
+      repository:
+        description: Public GitHub repository, as owner/name
+        required: true
+      commit:
+        description: Full commit SHA to build
+        required: true
+      context:
+        description: Build folder inside the repository
+        default: "."
+      dockerfile:
+        description: Dockerfile path inside the repository
+        default: Dockerfile
+      dockerfile_content:
+        description: Replacement Dockerfile, base64 encoded. Leave empty to use the repository's own.
+        required: false
+      build_args:
+        description: Public build settings, one KEY=value per line. Never put a secret here.
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ inputs.name }}-${{ inputs.commit }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check the inputs
+        id: check
+        env:
+          NAME: ${{ inputs.name }}
+          REPOSITORY: ${{ inputs.repository }}
+          COMMIT: ${{ inputs.commit }}
+          CONTEXT: ${{ inputs.context }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          [[ "$NAME" =~ ^[a-z0-9][a-z0-9-]{0,59}$ ]]
+          [[ "$REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]]
+          [[ "$COMMIT" =~ ^[a-f0-9]{40}$ ]]
+          for path in "$CONTEXT" "$DOCKERFILE"; do
+            [[ "$path" =~ ^[A-Za-z0-9._/-]+$ && ! "$path" =~ ^/ && ! "$path" =~ \.\. ]]
+          done
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}:$NAME-${COMMIT:0:12}" >> "$GITHUB_OUTPUT"
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          free -h && df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.repository }}
+          ref: ${{ inputs.commit }}
+          path: source
+          persist-credentials: false
+      - name: Use the replacement Dockerfile
+        if: inputs.dockerfile_content != ''
+        env:
+          CONTENT: ${{ inputs.dockerfile_content }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          target=$(realpath -m "source/$DOCKERFILE")
+          [[ "$target" == "$PWD/source/"* ]]
+          mkdir -p "$(dirname "$target")"
+          base64 -d <<< "$CONTENT" > "$target"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: source/${{ inputs.context }}
+          file: source/${{ inputs.dockerfile }}
+          build-args: ${{ inputs.build_args }}
+          platforms: linux/amd64
+          provenance: false
+          push: true
+          tags: ${{ steps.check.outputs.image }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            com.render.template.source=https://github.com/${{ inputs.repository }}/tree/${{ inputs.commit }}
+      - name: Report the image
+        env:
+          IMAGE: ${{ steps.check.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: echo "${IMAGE%%:*}@$DIGEST" | tee -a "$GITHUB_STEP_SUMMARY"
